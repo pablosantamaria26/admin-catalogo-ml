@@ -161,6 +161,8 @@ header{
 .import-grupo{margin:0 0 14px}
 .import-grupo-head{font-size:13px; margin-bottom:6px}
 .import-grupo-nota{font-size:11px; color:var(--text-muted); margin-bottom:6px; line-height:1.4}
+.import-iva-fila{display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text-main); cursor:pointer}
+.import-iva-fila input{width:18px; height:18px; margin:0; flex:none; accent-color:var(--primary); cursor:pointer}
 
 /* ── BULK PANEL ── */
 .bulk{
@@ -491,11 +493,16 @@ function renderReglaBox(){
 }
 
 // ── Calcula el precio final a partir del "precio de lista" nuevo, según la regla de la marca ──
+// true mientras se analiza una lista cuyos precios ya traen IVA.
+let IVA_INCLUIDO = false;
+
 function calcularPrecioFinal(marca, precioListaNuevo, producto){
   const r = reglaDe(marca);
   if (!r || r.estado !== "Definida" || precioListaNuevo == null || isNaN(precioListaNuevo)) return null;
   let base = precioListaNuevo;
-  if (r.iva_pct) base = base * (1 + Number(r.iva_pct)/100);
+  // Lista exportada del programa de gestión (Artículo / Descripción / Costo):
+  // el costo ya trae IVA, no se vuelve a sumar (ver ivaIncluidoEn).
+  if (r.iva_pct && !IVA_INCLUIDO) base = base * (1 + Number(r.iva_pct)/100);
   // Precio de lista por BULTO (Bio Bag / Melli): se divide por las unidades
   // del bulto, que ya están cargadas en la presentación "Bulto" del producto
   // (1000, 500 o 300 bolsas — lo mismo que dice la lista: "100 paquetes x10").
@@ -794,7 +801,7 @@ const importState = { fuentes: [], resultado: null };
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
 function resetImportPanel(){
-  importState.fuentes = []; importState.resultado = null; importState.forzar = {};
+  importState.fuentes = []; importState.resultado = null; importState.forzar = {}; importState.iva = {};
   $("importOrigen").style.display = "";
   $("importProgreso").style.display = "none";
   $("importPreview").style.display = "none";
@@ -1014,13 +1021,13 @@ function detectarPorRenglon(marca, prods, lineasCrudas, usarNombres){
   const asignados = [];
   for (const p of prods) {
     const pt = tokensDe(p.nombre).filter(t => !marcaToks.has(t));
-    // Por código de barras: si nuestro código interno es un EAN y aparece en
-    // un renglón, ese es el renglón — no hay forma de confundirse.
-    const ean = String(p.codigo || "");
-    if (/^\d{8,14}$/.test(ean)) {
-      const i = digitos.findIndex(d => d.includes(ean));
-      if (i >= 0) { asignados.push({ producto: p, i, pt: new Set(pt), porEan: true }); continue; }
-    }
+    // Por código de barras: si nuestro código interno es un EAN, o el artículo
+    // tiene EANs guardados aparte (`eans`: Durax tiene su código de Durax y,
+    // además, los del programa), y aparece en un renglón, ese es el renglón —
+    // no hay forma de confundirse.
+    const eans = [p.codigo, ...(Array.isArray(p.eans) ? p.eans : [])].map(e => String(e || "")).filter(e => /^\d{8,14}$/.test(e));
+    const iEan = eans.reduce((hallado, ean) => hallado >= 0 ? hallado : digitos.findIndex(d => d.includes(ean)), -1);
+    if (iEan >= 0) { asignados.push({ producto: p, i: iEan, pt: new Set(pt), porEan: true }); continue; }
     if (!usarNombres || !pt.length) continue;
     const nums = pt.filter(t => /^\d+$/.test(t));
     const palabras = pt.filter(t => !/^\d+$/.test(t));
@@ -1217,11 +1224,22 @@ function detectarMarca(marca, fuente, forzada){
 // `forzar` = { nombreDeFuente: marca } cuando Pablo eligió a mano de qué
 // proveedor es una lista que no se pudo reconocer sola (p.ej. un mensaje que
 // no nombra al proveedor).
+// ¿Los precios de esta lista ya traen IVA? Sí cuando es la exportación del
+// programa de gestión: un encabezado con «Artículo», «Descripción» y «Costo»
+// (03/12/2026: Durax.xlsx, sacado del programa). Pablo lo puede cambiar con la
+// casilla de cada grupo (importState.iva[nombre de la lista]).
+function ivaIncluidoEn(f){
+  if (importState.iva && f.nombre in importState.iva) return importState.iva[f.nombre];
+  // El programa exporta las tildes rotas («Art�culo»): «art culo» también vale.
+  return (f.lineas || []).slice(0, 15).some(l => { const n = normalizarTexto(l); return /\bart ?i?culo\b/.test(n) && /\bdescripci ?o?n\b/.test(n) && /\bcosto\b/.test(n); });
+}
+
 function analizarFuentes(fuentes, forzar){
   fuentes.forEach(f => {
     const norm = normalizarTexto(f.lineas.join(" "));
     f.textoNorm = norm.replace(/ /g, "");
     f.textoPalabras = new Set(norm.split(" "));
+    f.ivaIncluido = ivaIncluidoEn(f);
   });
   const marcas = [...new Set(CATALOGO.map(p => p.marca))];
   const porMarca = {};
@@ -1230,11 +1248,14 @@ function analizarFuentes(fuentes, forzar){
     let algo = false;
     const forzada = forzar && forzar[f.nombre];
     for (const marca of (forzada ? [forzada] : marcas)) {
-      const det = detectarMarca(marca, f, !!forzada);
+      IVA_INCLUIDO = f.ivaIncluido;
+      let det;
+      try { det = detectarMarca(marca, f, !!forzada); } finally { IVA_INCLUIDO = false; }
       if (!det) continue;
       algo = true;
       const g = porMarca[marca] || (porMarca[marca] = { marca, items: new Map(), fuentes: [], metodos: new Set(), noReconocidos: [] });
       g.fuentes.push(f.nombre); g.metodos.add(det.metodo);
+      if (f.ivaIncluido) (g.conIva = g.conIva || []).push(f.nombre);
       (det.noReconocidos || []).forEach(l => g.noReconocidos.push(l));
       for (const m of det.matched) {
         const previo = g.items.get(m.producto.codigo);
@@ -1294,6 +1315,13 @@ $("btnAnalizarTexto").onclick = () => {
 $("btnImportOtra").onclick = () => resetImportPanel();
 
 $("importGrupos").addEventListener("change", (e) => {
+  const iva = e.target.closest(".import-iva");
+  if (iva) {
+    importState.iva = { ...(importState.iva || {}), [iva.dataset.fuente]: iva.checked };
+    importState.resultado = analizarFuentes(importState.fuentes, importState.forzar);
+    renderImportPreview();
+    return;
+  }
   const sel = e.target.closest(".import-forzar");
   if (!sel || !sel.value) return;
   importState.forzar = { ...(importState.forzar || {}), [sel.dataset.fuente]: sel.value };
@@ -1334,6 +1362,7 @@ function renderImportPreview(){
     html += `
       <div class="import-grupo">
         <div class="import-grupo-head"><b>${escHtml(g.marca)}</b> · ${items.length} de ${prods.length} artículos reconocidos · <b>${ok.length}</b> cambian${iguales ? ` · ${iguales} iguales` : ""}</div>
+        ${reglaDe(g.marca) && reglaDe(g.marca).iva_pct ? g.fuentes.map(n => `<label class="import-grupo-nota import-iva-fila"><input type="checkbox" class="import-iva" data-fuente="${escHtml(n)}" ${(g.conIva || []).includes(n) ? "checked" : ""}> ${g.fuentes.length > 1 ? escHtml(n) + ": " : ""}los precios de esta lista <b>ya traen IVA</b> (costo del programa) — no se suma el ${escHtml(String(reglaDe(g.marca).iva_pct))} %</label>`).join("") : ""}
         ${raros.length ? `<div class="import-grupo-nota" style="color:#B45400">⚠️ ${raros.length} con un precio muy distinto al actual — marcados en rojo, NO se tocan.</div>` : ""}
         ${sinPrecio.length ? `<div class="import-grupo-nota">Sin precio en la lista (sin stock), quedan como están: ${sinPrecio.map(m => escHtml(m.producto.nombre)).join(", ")}</div>` : ""}
         ${faltan.length ? `<div class="import-grupo-nota">No están en la lista: ${faltan.map(p => escHtml(p.nombre)).join(", ")}</div>` : ""}
